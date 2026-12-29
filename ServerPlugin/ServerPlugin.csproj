@@ -343,7 +343,7 @@
   <!-- Copies the build output into Magnetar's Local plugin folder, which lives in
        Magnetar's config folder, but only if MagnetarData is set (see Directory.Build.props).
        Magnetar scans Local recursively for assemblies and identifies each plugin by
-       its DLL file name, so the plugin is deployed flat, with the MagnetarHub
+       its DLL file name, so the plugin is deployed flat, with the Magnetar Hub
        registration XML next to it as <AssemblyName>.dll.xml. -->
   <Target Name="DeployPlugin" AfterTargets="Build"
           Condition="'$(RunPostBuildEvent)' != 'Never' And '$(TargetFramework)' != ''">
