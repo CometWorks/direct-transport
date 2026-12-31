@@ -34,7 +34,9 @@ replaces that seam:
 A player who comes back while the server still holds the old connection, for
 example after a crash, gets in once that connection has been silent for 5
 seconds; it is closed first. If the old connection is still in use, the new one is
-refused, so nobody can push out a connected player by using its id.
+refused. Ids are not verified, so this is no protection against impersonation: the
+first to connect with an id keeps it while connected, and another client can take
+the id over once the connection has been silent for 5 seconds.
 
 Only the transport and auth are replaced — the join handshake, world download
 and replication are the stock engine paths. Lobby games replace the Steam lobby
