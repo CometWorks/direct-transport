@@ -31,6 +31,11 @@ replaces that seam:
 - Steam authentication is neutralised on both ends: the client sends a dummy
   auth ticket; the server admits every client (`UdpGameServer.BeginAuthSession`).
 
+A player who comes back while the server still holds the old connection, for
+example after a crash, gets in once that connection has been silent for 5
+seconds; it is closed first. If the old connection is still in use, the new one is
+refused, so nobody can push out a connected player by using its id.
+
 Only the transport and auth are replaced — the join handshake, world download
 and replication are the stock engine paths. Lobby games replace the Steam lobby
 service on top of that, see [Lobby games](#lobby-games).
@@ -180,6 +185,12 @@ Load the working copy through loader development folders: start Pulsar or
 Magnetar with `-sources` and add the repository with the Sources button. Builds
 deploy only if `Pulsar` or `MagnetarData` is set in `Directory.Build.props.user`
 or passed as `-p:Pulsar=...` / `-p:MagnetarData=...`, see *Deployment* below.
+
+Test the transport, without the game running (needs the Dedicated Server's `VRage.dll`):
+
+```
+dotnet test Tests -c Release
+```
 
 ### Folder path overrides
 
