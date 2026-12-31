@@ -50,6 +50,39 @@ public sealed class UdpPeer2Peer : IMyPeer2Peer, INetEventListener
     // the server; a server has one entry per connected client.
     private readonly ConcurrentDictionary<ulong, NetPeer> m_peersById = new();
 
+    // A connected peer sends a ping every second, so one this quiet is gone or cut off. Only such a
+    // peer gives way to a new connection with its id: ids aren't verified, and nobody may push out a
+    // player who is still there.
+    private readonly int m_silentPeerMs;
+
+    // Accept role, poll thread only: joins not answered yet, and the update at which the end of an
+    // id's last session was queued for the engine.
+    private readonly List<HeldJoin> m_heldJoins = new();
+    private readonly Dictionary<ulong, int> m_endingSessions = new();
+
+    // Calls of DispatchEngineEvents, one per engine update.
+    private volatile int m_updates;
+
+    // The engine ends a session (MyDedicatedServerBase.ClientLeft) one Invoke after ConnectionFailed,
+    // and calls CloseSession with the id. A new connection must not be in the map by then.
+    private const int SessionEndUpdates = 3;
+
+    private readonly struct HeldJoin
+    {
+        public readonly ConnectionRequest Request;
+        public readonly ulong ClientId;
+        public readonly string ClientName;
+        public readonly long Since;
+
+        public HeldJoin(ConnectionRequest request, ulong clientId, string clientName)
+        {
+            Request = request;
+            ClientId = clientId;
+            ClientName = clientName;
+            Since = Environment.TickCount64;
+        }
+    }
+
     private Thread m_pollThread;
     private volatile bool m_running;
 
@@ -102,6 +135,7 @@ public sealed class UdpPeer2Peer : IMyPeer2Peer, INetEventListener
     // on the engine's update thread; see m_engineEvents.
     public void DispatchEngineEvents()
     {
+        m_updates++;
         while (m_engineEvents.TryDequeue(out Action raise))
         {
             try
@@ -115,9 +149,11 @@ public sealed class UdpPeer2Peer : IMyPeer2Peer, INetEventListener
         }
     }
 
-    public UdpPeer2Peer(bool isServer)
+    // The tests shorten the times.
+    public UdpPeer2Peer(bool isServer, int disconnectTimeoutMs = 30000, int silentPeerMs = 5000)
     {
         m_isServer = isServer;
+        m_silentPeerMs = silentPeerMs;
         m_manager = new NetManager(this)
         {
             UnsyncedEvents = false,
@@ -125,7 +161,7 @@ public sealed class UdpPeer2Peer : IMyPeer2Peer, INetEventListener
             // A test network can push a lot of small reliable packets during
             // world streaming; keep the disconnect timeout generous so a busy
             // frame does not look like a dropped peer.
-            DisconnectTimeout = 30000,
+            DisconnectTimeout = disconnectTimeoutMs,
             ReconnectDelay = 500,
             // Covers a gateway's held join; see DirectTransport.ConnectTimeoutMs.
             MaxConnectAttempts = 50,
@@ -262,6 +298,7 @@ public sealed class UdpPeer2Peer : IMyPeer2Peer, INetEventListener
             try
             {
                 m_manager.PollEvents();
+                AcceptHeldJoins();
                 // Periodic per-peer liveness: diagnoses one-way silence (a remote watchdog sees
                 // nothing from us while we still receive) versus mutual socket death.
                 long now = Environment.TickCount64;
@@ -454,25 +491,87 @@ public sealed class UdpPeer2Peer : IMyPeer2Peer, INetEventListener
             ulong clientId = request.Data.GetULong();
             // Optional trailing field, see ConnectToServer.
             string clientName = request.Data.AvailableBytes > 0 ? request.Data.GetString() : null;
-            NetPeer peer = request.Accept();
-            peer.Tag = clientId;
-            m_peersById[clientId] = peer;
-            DirectTransport.Log($"Accepted client {clientId} from {request.RemoteEndPoint}");
 
-            // Let the engine register the session on its update thread; its
-            // handler calls AcceptSession, which we already satisfy via the
-            // map above, so the deferred delivery loses nothing. Steam
-            // delivers its SessionRequest callback the same way (from
-            // RunCallbacks on the update thread, after packets may already
-            // be arriving on the network thread).
-            m_engineEvents.Enqueue(() => SessionRequest?.Invoke(clientId));
-            m_engineEvents.Enqueue(() => PeerAccepted?.Invoke(clientId, clientName));
+            m_heldJoins.Add(new HeldJoin(request, clientId, clientName));
         }
         catch (Exception e)
         {
             DirectTransport.LogError("OnConnectionRequest failed: " + e);
             request.Reject();
         }
+    }
+
+    private void Accept(HeldJoin join)
+    {
+        ulong clientId = join.ClientId;
+        string clientName = join.ClientName;
+        NetPeer peer = join.Request.Accept();
+        peer.Tag = clientId;
+        m_peersById[clientId] = peer;
+        DirectTransport.Log($"Accepted client {clientId} from {join.Request.RemoteEndPoint}");
+
+        // Let the engine register the session on its update thread; its
+        // handler calls AcceptSession, which we already satisfy via the
+        // map above, so the deferred delivery loses nothing. Steam
+        // delivers its SessionRequest callback the same way (from
+        // RunCallbacks on the update thread, after packets may already
+        // be arriving on the network thread).
+        m_engineEvents.Enqueue(() => SessionRequest?.Invoke(clientId));
+        m_engineEvents.Enqueue(() => PeerAccepted?.Invoke(clientId, clientName));
+    }
+
+    // Answers the joins. A player who crashed or lost the link can be back before the old connection
+    // times out: that one is closed once it is silent, and the join waits until the engine has ended
+    // the old session. If the old connection is still in use, the join is refused.
+    private void AcceptHeldJoins()
+    {
+        for (int i = 0; i < m_heldJoins.Count; i++)
+        {
+            HeldJoin join = m_heldJoins[i];
+            long waited = Environment.TickCount64 - join.Since;
+            bool refuse = waited > DirectTransport.ConnectTimeoutMs;
+            if (!refuse && m_peersById.TryGetValue(join.ClientId, out NetPeer previous))
+            {
+                bool silent = previous.TimeSinceLastPacket >= m_silentPeerMs;
+                if (silent && previous.ConnectionState == ConnectionState.Connected)
+                {
+                    // Raises OnPeerDisconnected, which ends the session like any other.
+                    DirectTransport.Log($"Client {join.ClientId} connects again: closing its silent connection");
+                    m_manager.DisconnectPeer(previous);
+                }
+
+                // Not silent after this wait: it has sent something since the join came in.
+                refuse = !silent && waited > m_silentPeerMs;
+                if (!refuse)
+                    continue;
+            }
+            else if (!refuse && IsSessionEnding(join.ClientId))
+            {
+                continue;
+            }
+
+            m_heldJoins.RemoveAt(i--);
+            if (refuse || AcceptPeers != null && !AcceptPeers())
+            {
+                DirectTransport.Log($"Refused client {join.ClientId} from {join.Request.RemoteEndPoint}");
+                join.Request.Reject();
+            }
+            else
+            {
+                Accept(join);
+            }
+        }
+    }
+
+    // Whether the engine may not have ended the id's last session yet.
+    private bool IsSessionEnding(ulong clientId)
+    {
+        if (!m_endingSessions.TryGetValue(clientId, out int update))
+            return false;
+        if (m_updates - update < SessionEndUpdates)
+            return true;
+        m_endingSessions.Remove(clientId);
+        return false;
     }
 
     public void OnPeerConnected(NetPeer peer)
@@ -490,8 +589,17 @@ public sealed class UdpPeer2Peer : IMyPeer2Peer, INetEventListener
     public void OnPeerDisconnected(NetPeer peer, DisconnectInfo disconnectInfo)
     {
         ulong id = peer.Tag is ulong tag ? tag : (m_isServer ? 0uL : m_serverId);
-        if (id != 0uL)
-            m_peersById.TryRemove(id, out _);
+        // Only this peer's own entry: the id may belong to a newer connection already, for example after
+        // CloseSession. That one stays, and the engine must not hear that it failed.
+        if (
+            id != 0uL
+            && !((ICollection<KeyValuePair<ulong, NetPeer>>)m_peersById).Remove(new(id, peer))
+            && m_peersById.ContainsKey(id)
+        )
+        {
+            DirectTransport.Log($"Earlier connection of peer {id} closed: {disconnectInfo.Reason}");
+            return;
+        }
 
         DirectTransport.Log($"Peer {id} disconnected: {disconnectInfo.Reason}");
         if (!m_isServer)
@@ -503,6 +611,8 @@ public sealed class UdpPeer2Peer : IMyPeer2Peer, INetEventListener
             // HostLeft and unloads the session; invoked from this poll thread
             // it corrupts the GUI/render state and crashes the game.
             string reason = disconnectInfo.Reason.ToString();
+            if (m_isServer)
+                m_endingSessions[id] = m_updates;
             m_engineEvents.Enqueue(() => ConnectionFailed?.Invoke(id, reason));
         }
     }
